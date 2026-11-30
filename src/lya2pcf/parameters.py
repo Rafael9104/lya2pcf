@@ -5,6 +5,7 @@
     The config file loaded is ./parameters.yml by default; override with
     the LYA2PCF_CONFIG environment variable.
 """
+import itertools
 import os
 import warnings
 import numpy as np
@@ -46,8 +47,9 @@ corr_dir = _cfg['corr_dir']
 # Names of the HDUs and metadata columns in the delta files; see parameters.yml.
 # Split by where they are looked up, since the two need different error reports.
 delta_hdu_keys = ('delta', 'lambda', 'weight', 'metadata')
-delta_column_keys = ('los_id', 'targetid', 'ra', 'dec')
-delta_keys = _cfg['delta_keys']
+delta_column_keys = ('los_id', 'targetid', 'ra', 'dec', 'z_qso')
+# z_qso has a default because config files from before the metals do not have it.
+delta_keys = {'z_qso': 'Z', **_cfg['delta_keys']}
 _missing_keys = [k for k in delta_hdu_keys + delta_column_keys if k not in delta_keys]
 if _missing_keys:
     raise ValueError("delta_keys in %s is missing: %s"
@@ -112,6 +114,49 @@ threads_per_block_2d = tuple(_cfg['2d_threads_per_block'])
 max_threads = _cfg['max_threads']
 
 number_of_neighs = _cfg['number_of_neighs']
+
+# Fraction of each forest's neighbours left out of the distortion and metal matrices.
+reject_fraction = _cfg.get('reject_fraction', 0.95)
+
+# Metal matrices: the absorbers as {name: rest-frame wavelength in Angstrom}, and
+# the pairs of them to compute. The keys are optional, so that config files from
+# before the metals still load.
+metals = _cfg.get('metals') or {}
+if not isinstance(metals, dict):
+    raise ValueError("metals in %s must be lines of the form 'name: wavelength', got %r"
+                     % (_config_path, metals))
+for _name, _wavelength in metals.items():
+    if (isinstance(_wavelength, bool) or not isinstance(_wavelength, (int, float))
+            or not 0 < _wavelength < float('inf')):
+        raise ValueError("the wavelength of metal %s in %s must be a positive number, got %r"
+                         % (_name, _config_path, _wavelength))
+    # '-' joins the two names of a pair in the output.
+    if not isinstance(_name, str) or '-' in _name or _name == 'Lya':
+        raise ValueError("%r cannot be the name of a metal in %s: it must be text without '-', "
+                         "and Lya is reserved for Lyman alpha" % (_name, _config_path))
+absorbers = {'Lya': lambdaa, **metals}
+gamma_metals = _cfg.get('gamma_metals', 0)
+
+_all_pairs = [pair for pair in itertools.combinations_with_replacement(absorbers, 2)
+              if pair != ('Lya', 'Lya')]
+metal_pairs = _cfg.get('metal_pairs') or []
+if metal_pairs == 'all':
+    metal_pairs = _all_pairs
+elif not isinstance(metal_pairs, list):
+    raise ValueError("metal_pairs in %s must be a list of pairs or 'all', got %r"
+                     % (_config_path, metal_pairs))
+else:
+    # Stored in the order of the absorbers, so that [A, B] and [B, A] are the same pair.
+    _order = {name: k for k, name in enumerate(absorbers)}
+    for _pair in metal_pairs:
+        if (not isinstance(_pair, list) or len(_pair) != 2
+                or any(not isinstance(_name, str) or _name not in absorbers for _name in _pair)
+                or _pair == ['Lya', 'Lya']):
+            raise ValueError("%r in metal_pairs of %s must be a pair of %s, other than Lya with Lya"
+                             % (_pair, _config_path, ', '.join(absorbers)))
+    metal_pairs = [tuple(sorted(_pair, key=_order.get)) for _pair in metal_pairs]
+    if len(set(metal_pairs)) != len(metal_pairs):
+        raise ValueError("metal_pairs in %s has a repeated pair" % _config_path)
 
 # How many of pair_correlation's histograms are accumulated in shared memory.
 # None (the default) uses as many as the GPU allows.

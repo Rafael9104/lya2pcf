@@ -6,6 +6,7 @@ import pycuda.autoinit  # noqa: F401  (creates the CUDA context every pycuda cal
 import pycuda.gpuarray as gpuarray
 
 from . import parameters as params
+from . import cosmology
 from . import gpu_support
 from . import streaming_upload
 
@@ -31,6 +32,13 @@ class DistortionGPU:
     shape_hist  shape of the distortion's (rp, rt) histogram
     angmax      maximum angle between two forests that are neighbours
     reject_fraction  fraction of each forest's neighbours that is left out
+    metals      True to compute the metal matrices (metals_per_pixel) instead of the
+                distortion matrix (distortion_per_pixel). Every buffer with a
+                number_of_neighs axis (etas, activeBs, bin_rp/bin_rt...) and the fields
+                used only to project the forests belong to the distortion and are not
+                allocated. Instead it has the redshift of the pixels, that of the
+                quasars, and the distances to the pixels as seen by the pair of
+                absorbers being computed (set_absorbers).
 
     `data` is the {pixel: [forests]} dict distortion_per_pixel's forests come from,
     with the per-pixel arrays already dropped. `clamped_forests` counts the forests
@@ -39,7 +47,8 @@ class DistortionGPU:
     distortion.py).
     """
 
-    def __init__(self, plan, shape_hist, angmax, reject_fraction):
+    def __init__(self, plan, shape_hist, angmax, reject_fraction, metals=False):
+        self.metals = metals
         self.shape_hist = shape_hist
         self.angmax = angmax
         self.reject_fraction = reject_fraction
@@ -63,32 +72,72 @@ class DistortionGPU:
         itemsize = np.dtype(params.gpu_dtype).itemsize
         ml, neighs, bins = int(max_lenght), params.number_of_neighs, int(total_bins)
         forest_bytes = count_forests * ml * itemsize
-        gpu_support.require_memory(
-            3 * forest_bytes                             # dc, we, dl
-            + 5 * count_forests * itemsize               # x, y, z, odl2, omega
+        common_bytes = (
+            3 * forest_bytes                             # dc, we, dl (redshift for the metals)
             + bins * itemsize                            # weight_B
-            + bins * bins * itemsize                     # dist_hist
-            + 4 * bins * ml * neighs * itemsize          # etas12/21/13/31
-            + 4 * bins * neighs * itemsize               # etas22/23/32/33
-            + bins * neighs + bins * neighs * 4          # activeBs + index
-            + neighs * 4                                 # index_j
-            + 2 * ml * ml * neighs * 4,                  # bin_rp/bin_rt
-            "distortion buffers (longest forest %d pixels, %d neighbours, %d bins)"
-            % (ml, neighs, bins),
-            ["coadd/rebin the deltas upstream: the bin_rp/bin_rt buffers scale "
-             "as the square of the forest length, so coadding by 3 saves about 9x",
-             "lower 'number_of_neighs' in parameters.yml, which scales most buffers",
-             "use coarser binning (larger bin_size_r, or smaller rmax)"])
+            + bins * bins * itemsize)                    # dist_hist
+        # Lyman alpha distances are gran_dc_d already; only the other absorbers of a
+        # pair need a buffer, and only for the pair being computed.
+        number_of_distances = max((len(set(pair) - {'Lya'}) for pair in params.metal_pairs), default=0)
+        if metals:
+            gpu_support.require_memory(
+                common_bytes
+                + 4 * count_forests * itemsize           # x, y, z, z_qso
+                + number_of_distances * forest_bytes,    # dc_metals
+                "metal matrix buffers (longest forest %d pixels, %d bins)" % (ml, bins),
+                ["coadd/rebin the deltas: every forest buffer scales with the forest length",
+                 "split the run over more GPUs, so each one holds fewer forests",
+                 "use coarser binning (larger bin_size_r, or smaller rmax)"])
+            big_fields = ('dc', 'we', 'redshift')
+            small_fields = ('x', 'y', 'z', 'z_qso')
+        else:
+            gpu_support.require_memory(
+                common_bytes
+                + 5 * count_forests * itemsize               # x, y, z, odl2, omega
+                + 4 * bins * ml * neighs * itemsize          # etas12/21/13/31
+                + 4 * bins * neighs * itemsize               # etas22/23/32/33
+                + bins * neighs + bins * neighs * 4          # activeBs + index
+                + neighs * 4                                 # index_j
+                + 2 * ml * ml * neighs * 4,                  # bin_rp/bin_rt
+                "distortion buffers (longest forest %d pixels, %d neighbours, %d bins)"
+                % (ml, neighs, bins),
+                ["coadd/rebin the deltas upstream: the bin_rp/bin_rt buffers scale "
+                 "as the square of the forest length, so coadding by 3 saves about 9x",
+                 "lower 'number_of_neighs' in parameters.yml, which scales most buffers",
+                 "use coarser binning (larger bin_size_r, or smaller rmax)"])
+            big_fields = ('dc', 'we', 'delta_lambda')
+            small_fields = ('x', 'y', 'z', 'omega_delta_lambda2', 'omega')
 
         big, small, self.data = streaming_upload.stream_forests_to_gpu(
-            plan, ('dc', 'we', 'delta_lambda'),
-            ('x', 'y', 'z', 'omega_delta_lambda2', 'omega'), params.gpu_dtype)
-        self.gran_dc_d, self.gran_we_d, self.gran_dl_d = big['dc'], big['we'], big['delta_lambda']
+            plan, big_fields, small_fields, params.gpu_dtype)
+        self.gran_dc_d, self.gran_we_d = big['dc'], big['we']
         self.gran_x_d, self.gran_y_d, self.gran_z_d = small['x'], small['y'], small['z']
-        self.gran_odl2_d, self.gran_omega_d = small['omega_delta_lambda2'], small['omega']
+        if metals:
+            self.gran_redshift_d, self.gran_z_qso_d = big['redshift'], small['z_qso']
+            self.dc_metals_d = [cuda.mem_alloc(forest_bytes) for _ in range(number_of_distances)]
+            self.absorbers = None
+            # Forests copied at once by set_absorbers, about 64 MB of host memory.
+            self.distance_batch = max(1, 64*2**20 // (ml * itemsize))
+            self.count_forests = count_forests
+        else:
+            self.gran_dl_d = big['delta_lambda']
+            self.gran_odl2_d, self.gran_omega_d = small['omega_delta_lambda2'], small['omega']
 
         self.numpix_d = gpuarray.to_gpu(np.array(shape_hist, dtype = np.int32))
         self.weight_B_d = gpuarray.to_gpu(np.zeros(total_bins, dtype = params.gpu_dtype))
+
+        ldist = np.empty((total_bins,total_bins), dtype = params.gpu_dtype).nbytes
+        self.dist_hist_d = cuda.mem_alloc(ldist)
+
+        self.binner_d = gpuarray.to_gpu(np.array([params.numpix_rp / params.rmax, params.numpix_rt / params.rmax], dtype = params.gpu_dtype))
+
+        if not metals:
+            self._allocate_distortion_buffers()
+
+    def _allocate_distortion_buffers(self):
+        """ The scratch buffers only the distortion matrix needs: everything with a
+        number_of_neighs axis. """
+        shape_hist, total_bins, max_lenght = self.shape_hist, self.total_bins, self.max_lenght
 
         # compute_d's per-block cache of order_active's output (see the kernel's
         # own comment and IMPROVEMENTS.md #22): one tot_pix-wide int32 slice per
@@ -110,11 +159,6 @@ class DistortionGPU:
                 "parameters.yml) or a smaller distortion_threads_per_block[2] to fit."
                 % (self.compute_d_shared_bytes, params.distortion_threads_per_block[2],
                    int(total_bins), np.dtype(np.int32).itemsize, max_shared))
-
-        ldist = np.empty((total_bins,total_bins), dtype = params.gpu_dtype).nbytes
-        self.dist_hist_d = cuda.mem_alloc(ldist)
-
-        self.binner_d = gpuarray.to_gpu(np.array([params.numpix_rp / params.rmax, params.numpix_rt / params.rmax], dtype = params.gpu_dtype))
 
         # Sizes in bytes of the etas buffers (the ones with a pixel axis, the ones
         # without) and of index_j; memset to zero for every forest.
@@ -246,3 +290,40 @@ class DistortionGPU:
         weight_B = self.weight_B_d.get()
 
         return (dist_hist, weight_B)
+
+    def set_absorbers(self, absorber1, absorber2):
+        """ Prepares the distances of a pair of absorbers (names in params.absorbers):
+        afterwards dc_abs1_d and dc_abs2_d hold the distance to each pixel if its
+        absorption came from absorber1 and absorber2, with the layout of gran_dc_d.
+
+        They are computed from the redshifts on the GPU, in batches, since the forests
+        are not kept in host memory. Padding pixels are left at zero.
+        """
+        free = list(self.dc_metals_d)
+        distances = {'Lya': self.gran_dc_d}
+        slot_bytes = int(self.max_lenght) * np.dtype(params.gpu_dtype).itemsize
+        for name in (absorber1, absorber2):
+            if name in distances:
+                continue
+            distances[name] = free.pop()
+            for first in range(0, self.count_forests, self.distance_batch):
+                count = min(self.distance_batch, self.count_forests - first)
+                redshift = np.empty((count, int(self.max_lenght)), dtype = params.gpu_dtype)
+                cuda.memcpy_dtoh(redshift, int(self.gran_redshift_d) + first * slot_bytes)
+                real = redshift > 0
+                z_absorber = (1. + redshift[real].astype(np.float64))*params.lambdaa/params.absorbers[name] - 1.
+                dc = np.zeros_like(redshift)
+                dc[real] = cosmology.dc_interpol(z_absorber)
+                cuda.memcpy_htod(int(distances[name]) + first * slot_bytes, dc)
+        self.dc_abs1_d, self.dc_abs2_d = distances[absorber1], distances[absorber2]
+        self.absorbers = (absorber1, absorber2)
+
+    def metals_per_pixel(self, forest_list):
+        """ Metal matrix of the current pair of absorbers (set_absorbers) over the
+        forests of a healpix pixel. Must return (matrix, weight) like
+        distortion_per_pixel.
+
+        The neighbours kept are to be drawn independently for every pair of absorbers:
+        the random generator is not reset between pairs.
+        """
+        raise NotImplementedError('The metal matrix computation is not implemented yet.')

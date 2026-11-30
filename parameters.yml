@@ -34,6 +34,7 @@ delta_keys:
   targetid: "TARGETID"
   ra: "RA"
   dec: "DEC"
+  z_qso: "Z"            # redshift of the quasar
 
 # Rebinning (coadding) of the deltas, done by lya2pcf-extract as the forests
 # are read: every `rebin` consecutive pixels of the native wavelength grid are
@@ -60,6 +61,32 @@ gamma: 3.8
 z_ref: 2.25
 nside: 32  # Healpix parameter
 chiquito_arcsec: 2  # Minimum angle to approximate sin(x)~x, in arcsec
+
+# Fraction of each forest's neighbours left out, at random, of the distortion
+# and metal matrices. Overridden by lya2pcf-distort/lya2pcf-metals --excluded.
+reject_fraction: 0.95
+
+# Metal matrices (lya2pcf-metals).
+# Absorbers: a name of your choice (without '-') and the rest-frame wavelength
+# in Angstrom. Add or remove lines freely. Lyman alpha is always available, as
+# Lya, with the wavelength lambdaa above.
+metals:
+  Si3_1206: 1206.500
+  Si2_1193: 1193.2897
+  Si2_1190: 1190.4158
+  Si2_1260: 1260.4221
+  C4_1549: 1549.06      # mean of the doublet
+# Pairs of absorbers to compute, one matrix each: a list of pairs, or the word
+# all for every combination (20 matrices with the five metals above).
+metal_pairs:
+  - [Lya, Si3_1206]
+  - [Lya, Si2_1193]
+  - [Lya, Si2_1190]
+  - [Lya, Si2_1260]
+  - [C4_1549, C4_1549]
+# Redshift evolution of the metal absorption: the same exponent that gamma is
+# for Lyman alpha, i.e. the delta field evolves as (1+z)^(gamma/2). 0 = none.
+gamma_metals: 0
 
 # Parameters for the cosmology module
 Omm: 0.3153
