@@ -127,7 +127,9 @@ def main(metals=False):
     for pair in pairs:
         pair_name = '-'.join(pair)
         disto = np.zeros((total_bins, total_bins))
-        weight_A = np.zeros(total_bins)
+        # What each pixel returns next to the matrix: only the weights for the distortion,
+        # and five histograms for the metals (see metals_per_pixel), the weights first.
+        histogram = np.zeros((5,) + shape_hist if metals else total_bins)
 
         if metals and gpu is not None:
             log_file.write('\nPair of absorbers ' + pair_name)
@@ -142,15 +144,20 @@ def main(metals=False):
             log_file.flush()
 
             compute = gpu.metals_per_pixel if metals else gpu.distortion_per_pixel
-            disto_pix, weight_pix = compute(gpu.data[pixel])
+            disto_pix, histogram_pix = compute(gpu.data[pixel])
             disto += disto_pix
-            weight_A += weight_pix
+            histogram += histogram_pix
 
         if mpi_size > 1:
             disto = comm.reduce(disto)
-            weight_A = comm.reduce(weight_A)
+            histogram = comm.reduce(histogram)
         if mpi_rank == 0:
-            results[pair_name] = disto/weight_A[:, None]
+            weight_A = histogram[0].ravel() if metals else histogram
+            # The bins without pairs have zero weight; their rows are left at zero.
+            weight_A = weight_A[:, None]
+            results[pair_name] = np.divide(disto, weight_A, out = np.zeros_like(disto), where = weight_A != 0)
+            if metals:
+                results[pair_name + '-histogram'] = histogram
 
     if gpu is not None and gpu.clamped_forests > 0:
         clamp_message = ('%d of %d forests (%.2f%%) had more neighbours than number_of_neighs=%d after the '
@@ -163,7 +170,8 @@ def main(metals=False):
 
     if mpi_rank == 0:
         if metals:
-            # One array per pair of absorbers, named like 'Lya-Si3_1206'.
+            # Two arrays per pair of absorbers: the matrix, named like 'Lya-Si3_1206', and
+            # its histograms, 'Lya-Si3_1206-histogram'.
             np.savez(os.path.join(params.corr_dir, 'metals'), **results)
         else:
             np.save(os.path.join(params.corr_dir, 'distortion'), results['Lya-Lya'])

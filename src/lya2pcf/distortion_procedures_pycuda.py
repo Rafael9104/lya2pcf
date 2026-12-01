@@ -15,6 +15,12 @@ precompute_distances = mod.get_function("precompute_distances")
 compute_etas = mod.get_function("compute_etas")
 compute_d = mod.get_function("compute_d")
 order_active = mod.get_function("order_active")
+compute_metals = mod.get_function("compute_metals")
+
+# Histograms that metals_per_pixel returns next to the matrix. Must match
+# NUM_METAL_HISTOGRAMS in cuda_kernels.cpp: w of the Lya bins (denominator of the matrix), and w, w*z, w*rp,
+# w*rt of the bins of the absorbers.
+NUM_METAL_HISTOGRAMS = 5
 
 
 class DistortionGPU:
@@ -74,7 +80,6 @@ class DistortionGPU:
         forest_bytes = count_forests * ml * itemsize
         common_bytes = (
             3 * forest_bytes                             # dc, we, dl (redshift for the metals)
-            + bins * itemsize                            # weight_B
             + bins * bins * itemsize)                    # dist_hist
         # Lyman alpha distances are gran_dc_d already; only the other absorbers of a
         # pair need a buffer, and only for the pair being computed.
@@ -82,6 +87,7 @@ class DistortionGPU:
         if metals:
             gpu_support.require_memory(
                 common_bytes
+                + NUM_METAL_HISTOGRAMS * bins * itemsize # histogram
                 + 4 * count_forests * itemsize           # x, y, z, z_qso
                 + number_of_distances * forest_bytes,    # dc_metals
                 "metal matrix buffers (longest forest %d pixels, %d bins)" % (ml, bins),
@@ -93,6 +99,7 @@ class DistortionGPU:
         else:
             gpu_support.require_memory(
                 common_bytes
+                + bins * itemsize                            # weight_B
                 + 5 * count_forests * itemsize               # x, y, z, odl2, omega
                 + 4 * bins * ml * neighs * itemsize          # etas12/21/13/31
                 + 4 * bins * neighs * itemsize               # etas22/23/32/33
@@ -124,7 +131,6 @@ class DistortionGPU:
             self.gran_odl2_d, self.gran_omega_d = small['omega_delta_lambda2'], small['omega']
 
         self.numpix_d = gpuarray.to_gpu(np.array(shape_hist, dtype = np.int32))
-        self.weight_B_d = gpuarray.to_gpu(np.zeros(total_bins, dtype = params.gpu_dtype))
 
         ldist = np.empty((total_bins,total_bins), dtype = params.gpu_dtype).nbytes
         self.dist_hist_d = cuda.mem_alloc(ldist)
@@ -138,6 +144,8 @@ class DistortionGPU:
         """ The scratch buffers only the distortion matrix needs: everything with a
         number_of_neighs axis. """
         shape_hist, total_bins, max_lenght = self.shape_hist, self.total_bins, self.max_lenght
+
+        self.weight_B_d = gpuarray.to_gpu(np.zeros(total_bins, dtype = params.gpu_dtype))
 
         # compute_d's per-block cache of order_active's output (see the kernel's
         # own comment and IMPROVEMENTS.md #22): one tot_pix-wide int32 slice per
@@ -320,10 +328,79 @@ class DistortionGPU:
 
     def metals_per_pixel(self, forest_list):
         """ Metal matrix of the current pair of absorbers (set_absorbers) over the
-        forests of a healpix pixel. Must return (matrix, weight) like
-        distortion_per_pixel.
+        forests of a healpix pixel.
 
-        The neighbours kept are to be drawn independently for every pair of absorbers:
+        The neighbours kept are drawn independently for every pair of absorbers:
         the random generator is not reset between pairs.
+
+        Returns (dist_hist, histogram). dist_hist is the matrix before dividing by the
+        weights, [Lya bin, absorbers bin]. histogram has shape (5,) + shape_hist:
+            0: w     in the bin given by the Lya distances, of every pair in range
+            1: w     in the bin given by the distances of the absorbers, as the next ones
+            2: w*z   (z = mean redshift of the pair of absorbers)
+            3: w*rp
+            4: w*rt
+        dist_hist is to be divided by histogram 0; histograms 2, 3 and 4 by histogram 1.
         """
-        raise NotImplementedError('The metal matrix computation is not implemented yet.')
+        max_lenght = self.max_lenght
+
+        # Preparing data structure for the partial histograms
+        dist_hist = np.empty((self.total_bins, self.total_bins), dtype = params.gpu_dtype)
+        cuda.memset_d8_async(self.dist_hist_d, 0, dist_hist.nbytes)
+
+        # The five of them, one after the other, in a single buffer.
+        histogram = np.zeros((NUM_METAL_HISTOGRAMS,) + tuple(self.shape_hist), dtype = params.gpu_dtype)
+        histogram_d = cuda.mem_alloc(histogram.nbytes)
+        cuda.memcpy_htod(histogram_d, histogram)
+
+        # Properties of the two absorbers: lambda_Lya/lambda, so that
+        # 1+z_absorber = (1+z)*ratio, and the exponent of their redshift evolution.
+        # numpy scalars, which the kernel takes by value.
+        myfloat = params.gpu_dtype
+        ratio1, ratio2 = (myfloat(params.lambdaa/params.absorbers[name]) for name in self.absorbers)
+        exponent1, exponent2 = (myfloat(params.gammaovertwo if name == 'Lya' else params.gamma_metals/2)
+            for name in self.absorbers)
+        # Different absorbers: every pair of pixels also contributes with them swapped.
+        add_reverse = np.int32(self.absorbers[0] != self.absorbers[1])
+
+        for forest1 in forest_list[:]:
+            forest1_lenght = forest1.num_points
+            # Looking for neighbors
+            neighbors_full = forest1.neighborhood(self.data, self.angmax)
+            number_of_neighs_full = len(neighbors_full)
+            self.forests_seen += 1
+            # Not capped at params.number_of_neighs: no buffer here has that dimension.
+            number_of_neighs = int(np.ceil(number_of_neighs_full*(1.-self.reject_fraction)))
+            if number_of_neighs == 0:
+                # This forest have zero neighbors
+                continue
+            # Choosing only a percentage of the pairs
+            random.shuffle(neighbors_full)
+            neighbors = neighbors_full[:number_of_neighs]
+            neigh_index = np.array([forest2.index for forest2 in neighbors], dtype = np.int32)
+            neigh_sizes = np.array([forest2.num_points for forest2 in neighbors], dtype = np.int32)
+            base = np.array([forest1.index, forest1_lenght, number_of_neighs], dtype = np.int32)
+
+            base_d = gpuarray.to_gpu(base)
+            neigh_index_d = gpuarray.to_gpu(neigh_index)
+            neigh_sizes_d = gpuarray.to_gpu(neigh_sizes)
+
+            # One thread per (pixel of forest1, pixel of forest2, neighbour), as in the distortion.
+            total_blocks_x = int(np.ceil(forest1_lenght / params.distortion_threads_per_block[0]))
+            total_blocks_y = int(np.ceil(int(neigh_sizes.max()) / params.distortion_threads_per_block[1]))
+            total_blocks_z = int(np.ceil(number_of_neighs / params.distortion_threads_per_block[2]))
+            total_blocks_dist = (total_blocks_x, total_blocks_y, total_blocks_z)
+
+            # gran_dc_d, dc_abs1_d and dc_abs2_d can be the same buffer (set_absorbers).
+            compute_metals(max_lenght, self.numpix_d, base_d, neigh_index_d, neigh_sizes_d, self.binner_d,
+                self.gran_x_d, self.gran_y_d, self.gran_z_d, self.gran_we_d,
+                self.gran_dc_d, self.dc_abs1_d, self.dc_abs2_d,
+                self.gran_redshift_d, self.gran_z_qso_d,
+                ratio1, ratio2, exponent1, exponent2, myfloat(params.z_ref), add_reverse,
+                self.dist_hist_d, histogram_d,
+                block = params.distortion_threads_per_block, grid = total_blocks_dist)
+
+        cuda.memcpy_dtoh(dist_hist, self.dist_hist_d)
+        cuda.memcpy_dtoh(histogram, histogram_d)
+
+        return (dist_hist, histogram)

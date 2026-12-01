@@ -139,29 +139,8 @@ To compute the metal matrices, which describe the contamination of the Lyman alp
 ```
 $ mpirun -np NUMBER_OF_CORES lya2pcf-metals
 ```
-> **Work in progress:** the computation of the histograms is not implemented yet, so for now this command stops with a `NotImplementedError`.
 
-As with the distortion, it is GPU-only and needs one rank per GPU. These are its settings in `parameters.yml`:
-
-| Parameter | Meaning |
-|---|---|
-| `metals` | The metals: a name of your choice (without `-`) and its rest-frame wavelength in Angstrom. Add a line to include a new one. Lyman alpha is always available as `Lya`. |
-| `metal_pairs` | The pairs of absorbers to compute, one matrix each, or the word `all` for every combination. |
-| `gamma_metals` | Redshift evolution of the metal absorption, with the same meaning as `gamma` for Lyman alpha (0 for none). |
-| `reject_fraction` | Fraction of the forest pairs left out at random. It applies to the distortion matrix too, and `--excluded` overrides it in both commands. |
-
-For example, to add a metal and compute its matrix with Lyman alpha, add a line to each list:
-```yaml
-metals:
-  Si3_1206: 1206.500
-  Mg2_2800: 2799.1
-metal_pairs:
-  - [Lya, Si3_1206]
-  - [Lya, Mg2_2800]
-```
-The matrices are stored in the file `metals.npz` in the directory `corr_dir`, with one array per pair, named like `Lya-Si3_1206`.
-
-The metals need the redshifts of the pixels and of the quasar. Data extracted with older versions does not have them, and the command will ask you to run the extraction again. The quasar redshift is read from the metadata column set by `z_qso` in `delta_keys` (`Z` by default); `lya2pcf-extract-eboss` takes it from the `Z` key of the header of each forest.
+As with the distortion, it is GPU-only. The matrices are stored in the file `metals.npz` in the directory `corr_dir`, with one array per pair, named like `Lya-Si3_1206`.
 
 Now that the hardest part has finished, you just need to compute the correlation function and its error with
 ```
