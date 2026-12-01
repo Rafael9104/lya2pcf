@@ -154,7 +154,8 @@ def export_metals():
         info.append((name, *(params.absorbers[absorber] for absorber in absorbers)))
 
     for absorber in sorted(set('-'.join(pairs).split('-')) - set(params.vega_names)):
-        print('The metal ' + absorber + ' is not in vega_names: it is exported with that name.')
+        warnings.warn('The metal ' + absorber + ' is not in vega_names, in the parameters file: it is '
+            'exported with that name, which Vega may not know.')
 
     header = {
     'RPMIN': 0,

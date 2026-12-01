@@ -138,8 +138,10 @@ for _name, _wavelength in metals.items():
                          "and Lya is reserved for Lyman alpha" % (_name, _config_path))
 absorbers = {'Lya': lambdaa, **metals}
 gamma_metals = _cfg.get('gamma_metals', 0)
-# Names of the absorbers in the file exported for Vega; the rest keep their own.
-vega_names = {'Lya': 'LYA', **(_cfg.get('vega_names') or {})}
+# Names of the absorbers in the file exported for Vega. vega_names in the config file
+# adds to these or replaces them; the metals without one keep their own name.
+vega_names = {'Lya': 'LYA', 'Si3_1206': 'SiIII(1207)', 'Si2_1193': 'SiII(1193)', 'Si2_1190': 'SiII(1190)',
+              'Si2_1260': 'SiII(1260)', 'C4_1549': 'CIV(eff)', **(_cfg.get('vega_names') or {})}
 
 _all_pairs = [pair for pair in itertools.combinations_with_replacement(absorbers, 2)
               if pair != ('Lya', 'Lya')]
