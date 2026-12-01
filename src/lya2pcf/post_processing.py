@@ -212,7 +212,7 @@ def main():
         warnings.warn('No distortion.npy found. Compute it first if you want to obtain a fits.gz file with all the outputs.')
         quit()
 
-    fits_file = fitsio.FITS(os.path.join(params.corr_dir, fits_name_file), 'rw')
+    fits_file = fitsio.FITS(os.path.join(params.corr_dir, fits_name_file), 'rw', clobber = True)
     
     n_rows = params.numpix_rp * params.numpix_rt
     matrix_type =  ('f8', (n_rows,))
@@ -223,6 +223,9 @@ def main():
     table_data['RP'] = rp.flatten()
     table_data['RT'] = rt.flatten()
     table_data['Z']  = z.flatten()
+    if args.diagonal_error:
+        # Only the diagonal is known.
+        covariance = np.diag(error.flatten()**2)
     table_data['CO'] = covariance
     table_data['DM'] = distortion
     
@@ -248,7 +251,7 @@ def main():
     'WL': -1}
 
     fits_file.write(table_data, extname='COR', header = header)
-    fits_file.close
+    fits_file.close()
 
 
 if __name__ == '__main__':
