@@ -82,7 +82,7 @@ $ pip install -e ".[gpu]"
 ```
 
 **Running anything that imports mpi4py** (`lya2pcf-correlate`,
-`lya2pcf-distort`) needs two things set *every session* (unlike the two
+`lya2pcf-distort`, `lya2pcf-metals`) needs two things set *every session* (unlike the two
 build-time fixes above, these aren't baked into anything): mpi4py's newer
 "MPI ABI" loader resolves the actual MPI library at runtime via `dlopen`,
 and Cray's generic-named MPICH ABI shim
@@ -134,6 +134,13 @@ To compute the distortion matrix you need to run
 $ mpirun -np NUMBER_OF_CORES lya2pcf-distort
 ```
 it will produce the file `distortion.npy` in the directory `corr_dir`. The distortion matrix is GPU-only by design; there is no CPU path.
+
+To compute the metal matrices, which describe the contamination of the Lyman alpha correlation by the absorption of metals, run
+```
+$ mpirun -np NUMBER_OF_CORES lya2pcf-metals
+```
+
+As with the distortion, it is GPU-only. The matrices are stored in the file `metals.npz` in the directory `corr_dir`, with one array per pair, named like `Lya-Si3_1206`.
 
 Now that the hardest part has finished, you just need to compute the correlation function and its error with
 ```

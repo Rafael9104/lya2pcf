@@ -191,6 +191,7 @@ def record_from_deltas(file, rebin=1):
             metadata[keys['ra']][i],
             metadata[keys['dec']][i],
             len(lambd))
+        forest_data.z_qso = float(metadata[keys['z_qso']][i])
         z = lambd/params.lambdaa - 1
         loglam = np.log10(lambd)
         correctionfactor=np.power((z + 1.)/(1. + params.z_ref), params.gammaovertwo)

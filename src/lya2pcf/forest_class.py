@@ -39,6 +39,9 @@ class quasar(object):
         # Redshift of each pixel of the forest, lambda/lambda_Lya - 1
         self.redshift = np.zeros(lenght, dtype=np.float64)
 
+        # Redshift of the quasar itself
+        self.z_qso = 0.
+
         # Unitary cartesian coordinates
         self.x = np.cos(ra)*np.cos(dec)
         self.y = np.sin(ra)*np.cos(dec)

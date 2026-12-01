@@ -39,6 +39,7 @@ def record_from_deltas(file):
             header['RA'],
             header['DEC'],
             len(forest['WEIGHT'][:]))
+        forest_data.z_qso = float(header['Z'])
         
         loglam = forest['LOGLAM'][:]
         z = np.power(10, (loglam - params.la)) - 1.

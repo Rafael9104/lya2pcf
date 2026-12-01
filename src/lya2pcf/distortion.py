@@ -33,8 +33,9 @@ def main():
         parser = argparse.ArgumentParser(formatter_class=argparse.ArgumentDefaultsHelpFormatter,
                 description='Takes the data*.npy files and computes the distortion matrix of the two point correlation funcion.')
 
-        parser.add_argument('--excluded', default = 0.95, required = False,
-                help = 'Fraction of forests pairs excluded from the computation.')
+        parser.add_argument('--excluded', type = float, default = params.reject_fraction, required = False,
+                help = 'Fraction of forests pairs excluded from the computation. '
+                'Defaults to reject_fraction in parameters.yml.')
 
         parser.add_argument('--partition-order', choices=['nest', 'ring'], default='nest', required=False,
                 help='How the healpix pixels are ordered before being cut into one contiguous slice per MPI rank. '
@@ -82,7 +83,7 @@ def main():
         # Streamed to the GPU one data file at a time; see streaming_upload.py.
         plan = pixel_partition.plan_rank_data(params.data_dir, index, owned_pixels, buffer_pixels)
         log_file.write('\nStreaming ' + str(plan.count_forests) + ' forests from ' + str(len(plan.files)) + ' data files to the GPU.')
-        gpu = distortion.DistortionGPU(plan, shape_hist, angmax, float(args.excluded))
+        gpu = distortion.DistortionGPU(plan, shape_hist, angmax, args.excluded)
 
         ###############################################################################
         # This is the core of the program, where the distortion matrix is computed    #
@@ -126,7 +127,11 @@ def main():
         weight_total = weight_A
 
     if mpi_rank == 0:
-            np.save(os.path.join(params.corr_dir, 'distortion'), distortion_total/weight_total[:, None])
+        # The bins without pairs have zero weight; their rows are left at zero.
+        weight_total = weight_total[:, None]
+        distortion_total = np.divide(distortion_total, weight_total,
+            out = np.zeros_like(distortion_total), where = weight_total != 0)
+        np.save(os.path.join(params.corr_dir, 'distortion'), distortion_total)
 
 
 if __name__ == '__main__':
