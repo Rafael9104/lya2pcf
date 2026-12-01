@@ -87,6 +87,14 @@ metal_pairs:
 # Redshift evolution of the metal absorption: the same exponent that gamma is
 # for Lyman alpha, i.e. the delta field evolves as (1+z)^(gamma/2). 0 = none.
 gamma_metals: 0
+# Names that Vega knows the metals by, used only by lya2pcf-post when it exports
+# the matrices. The metals that are not here are exported with their own name.
+vega_names:
+  Si3_1206: SiIII(1207)
+  Si2_1193: SiII(1193)
+  Si2_1190: SiII(1190)
+  Si2_1260: SiII(1260)
+  C4_1549: CIV(eff)
 
 # Parameters for the cosmology module
 Omm: 0.3153
@@ -136,6 +144,8 @@ distortion_threads_per_block: [8, 32, 4]
 # (pycuda's block= rejects anything but a 3-tuple), so each caller
 # appends whatever extra dimension it needs itself.
 2d_threads_per_block: [32, 32]
+# For the metal matrices: pixels of a neighbour, neighbours.
+metals_threads_per_block: [32, 8]
 max_threads: 1024
 
 number_of_neighs: 80

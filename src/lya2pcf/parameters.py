@@ -111,6 +111,8 @@ distortion_threads_per_block = tuple(_cfg['distortion_threads_per_block'])
 # "2d_threads_per_block" in the YAML, since that's what it is; renamed
 # here because Python identifiers can't start with a digit.
 threads_per_block_2d = tuple(_cfg['2d_threads_per_block'])
+# Threads of compute_metals' blocks: (pixels of a neighbour, neighbours).
+metals_threads_per_block = tuple(_cfg.get('metals_threads_per_block', (32, 8)))
 max_threads = _cfg['max_threads']
 
 number_of_neighs = _cfg['number_of_neighs']
@@ -136,6 +138,8 @@ for _name, _wavelength in metals.items():
                          "and Lya is reserved for Lyman alpha" % (_name, _config_path))
 absorbers = {'Lya': lambdaa, **metals}
 gamma_metals = _cfg.get('gamma_metals', 0)
+# Names of the absorbers in the file exported for Vega; the rest keep their own.
+vega_names = {'Lya': 'LYA', **(_cfg.get('vega_names') or {})}
 
 _all_pairs = [pair for pair in itertools.combinations_with_replacement(absorbers, 2)
               if pair != ('Lya', 'Lya')]

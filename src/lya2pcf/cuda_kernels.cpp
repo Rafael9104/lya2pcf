@@ -404,75 +404,92 @@ __global__ void compute_d(int max_lenght, const int * numpix, const int * base,
    dc, dc_abs1 and dc_abs2 can be the same buffer, so no `__restrict__` here. */
 #define NUM_METAL_HISTOGRAMS 5
 
-__global__ void compute_metals(int max_lenght, const int * numpix, const int * base,
-    const int * neigh_index, const int * neigh_sizes, const myfloat * binner,
-    const myfloat * x, const myfloat * y, const myfloat * z, const myfloat * we,
-    const myfloat * dc, const myfloat * dc_abs1, const myfloat * dc_abs2,
-    const myfloat * redshift, const myfloat * z_qso,
-    const myfloat ratio1, const myfloat ratio2,
-    const myfloat exponent1, const myfloat exponent2,
-    const myfloat z_ref, const int add_reverse,
-    myfloat * d_hist, myfloat * hist) {
-    const int i = blockDim.x*blockIdx.x + threadIdx.x;
-    const int j = blockDim.y*blockIdx.y + threadIdx.y;
-    const int f2 = blockDim.z*blockIdx.z + threadIdx.z;
+__global__ void compute_metals(
+        const int indice1, const int size1, const int numero_neigs,
+        const int * neigh_index, const int * neigh_sizes,
+        const int numpix_rp, const int numpix_rt, const int max_lenght,
+        const myfloat rpmax, const myfloat rtmax,
+        const myfloat * x, const myfloat * y, const myfloat * z, const myfloat * we,
+        const myfloat * dc, const myfloat * dc_abs1, const myfloat * dc_abs2,
+        const myfloat * redshift, const myfloat * z_qso,
+        const myfloat ratio1, const myfloat ratio2,
+        const myfloat exponent1, const myfloat exponent2,
+        const myfloat z_ref, const int add_reverse,
+        myfloat * d_hist, myfloat * hist){
+    // The threads are laid out as in pair_correlation: a block per pixel of forest 1,
+    // the pixels of the neighbours along y and the neighbours along z. The histograms
+    // are not kept in shared memory: it was measured to gain at most 6% (Tesla M60).
+    const myfloat binner_rp = numpix_rp/rpmax;
+    const myfloat binner_rt = numpix_rt/rtmax;
+    const int nbins = numpix_rp * numpix_rt;
 
-    const int indice1 = base[0];
-    const int size1 = base[1];
-    const int number_of_neighs = base[2];
-    const int numpix_rp = numpix[0];
-    const int numpix_rt = numpix[1];
-    const int tot_pix = numpix_rp*numpix_rt;
-    const myfloat binner_rp = binner[0];
-    const myfloat binner_rt = binner[1];
+    const int i = blockIdx.x;
+    const int startk = threadIdx.y;
+    const int startj = threadIdx.z;
+    const int stridek = blockDim.y;
+    const int stridej = blockDim.z;
 
-    if (i < size1 &&  f2 < number_of_neighs){
-        const int indice2 = neigh_index[f2];
-        const int size2 = neigh_sizes[f2];
-        if (j < size2){
-            const int indice1i = indice1 * max_lenght + i;
-            const int indice2j = indice2 * max_lenght + j;
-            // sin(theta12/2) from the chord: see pair_correlation.
-            const myfloat dx = x[indice1] - x[indice2], dy = y[indice1] - y[indice2], dz = z[indice1] - z[indice2];
-            const myfloat sin_half12 = 0.5 * sqrt(min(myfloat(4.), dx*dx + dy*dy + dz*dz));
-            const myfloat cos_half12 = sqrt(1. - sin_half12*sin_half12);
+    if(i < size1){
+        const int indice1i = indice1 * max_lenght + i;
+        const myfloat x1 = x[indice1], y1 = y[indice1], z1 = z[indice1];
+        const myfloat rc_1 = dc[indice1i];
+        const myfloat w_1 = we[indice1i];
+        const myfloat zplus1_1 = 1 + redshift[indice1i];
+        const myfloat zplus1_qso_1 = 1 + z_qso[indice1];
 
-            const int binp_A = myfloat2int_rd(fabs(dc[indice1i] - dc[indice2j]) * cos_half12 * binner_rp);
-            const int bint_A = myfloat2int_rd((dc[indice1i] + dc[indice2j]) * sin_half12 * binner_rt);
+        // order 0: absorber 1 in forest 1 and 2 in forest 2; order 1: the reverse.
+        for(int order = 0; order <= add_reverse; order++){
+            const myfloat ratio_1 = order == 0 ? ratio1 : ratio2;
+            const myfloat ratio_2 = order == 0 ? ratio2 : ratio1;
+            const myfloat exponent_2 = order == 0 ? exponent2 : exponent1;
+            const myfloat * dc_2 = order == 0 ? dc_abs2 : dc_abs1;
+            const myfloat rc_abs_1 = (order == 0 ? dc_abs1 : dc_abs2)[indice1i];
+            const myfloat zplus1_abs_1 = zplus1_1 * ratio_1;
+            if(zplus1_abs_1 < 1 || zplus1_abs_1 >= zplus1_qso_1){
+                continue;
+            }
+            const myfloat w_evol_1 = w_1 * pow(zplus1_abs_1/(1 + z_ref), order == 0 ? exponent1 : exponent2);
 
-            if (binp_A < numpix_rp && bint_A < numpix_rt){
-                const int A = binp_A*numpix_rt + bint_A;
-                const myfloat w12 = we[indice1i]*we[indice2j];
+            for(int j = startj; j < numero_neigs; j+=stridej){
+                const int indice2 = neigh_index[j];
+                const int size2 = neigh_sizes[j];
+                const myfloat zplus1_qso_2 = 1 + z_qso[indice2];
+                // sin(theta12/2) from the chord: see pair_correlation.
+                const myfloat dx = x1 - x[indice2], dy = y1 - y[indice2], dz = z1 - z[indice2];
+                const myfloat sin_half12 = 0.5 * sqrt(min(myfloat(4.), dx*dx + dy*dy + dz*dz));
+                const myfloat cos_half12 = sqrt(1. - sin_half12*sin_half12);
 
-                // order 0: absorber 1 in forest 1 and 2 in forest 2; order 1: the reverse.
-                for (int order = 0; order <= add_reverse; order++){
-                    const myfloat zplus1_1 = (1 + redshift[indice1i]) * (order == 0 ? ratio1 : ratio2);
-                    const myfloat zplus1_2 = (1 + redshift[indice2j]) * (order == 0 ? ratio2 : ratio1);
+                for(int k = startk; k < size2; k+=stridek){
+                    const int indice2k = indice2 * max_lenght + k;
+                    const myfloat rc_2 = dc[indice2k];
+                    const int binp_A = myfloat2int_rd(fabs(rc_1 - rc_2) * cos_half12 * binner_rp);
+                    const int bint_A = myfloat2int_rd((rc_1 + rc_2) * sin_half12 * binner_rt);
 
-                    if (zplus1_1 >= 1 && zplus1_1 < 1 + z_qso[indice1]
-                            && zplus1_2 >= 1 && zplus1_2 < 1 + z_qso[indice2]){
-                        atomicAdd(&hist[A], w12);
+                    if(binp_A < numpix_rp && bint_A < numpix_rt){
+                        const myfloat zplus1_abs_2 = (1 + redshift[indice2k]) * ratio_2;
+                        if(zplus1_abs_2 >= 1 && zplus1_abs_2 < zplus1_qso_2){
+                            const int A = binp_A*numpix_rt + bint_A;
+                            const myfloat w_2 = we[indice2k];
+                            atomicAdd(&hist[A], w_1*w_2);
 
-                        const myfloat rc_1 = (order == 0 ? dc_abs1 : dc_abs2)[indice1i];
-                        const myfloat rc_2 = (order == 0 ? dc_abs2 : dc_abs1)[indice2j];
-                        const myfloat rp = fabs(rc_1 - rc_2) * cos_half12;
-                        const myfloat rt = (rc_1 + rc_2) * sin_half12;
-                        const int binp_B = myfloat2int_rd(rp * binner_rp);
-                        const int bint_B = myfloat2int_rd(rt * binner_rt);
+                            const myfloat rc_abs_2 = dc_2[indice2k];
+                            const myfloat rp = fabs(rc_abs_1 - rc_abs_2) * cos_half12;
+                            const myfloat rt = (rc_abs_1 + rc_abs_2) * sin_half12;
+                            const int binp_B = myfloat2int_rd(rp * binner_rp);
+                            const int bint_B = myfloat2int_rd(rt * binner_rt);
 
-                        if (binp_B < numpix_rp && bint_B < numpix_rt){
-                            const int B = binp_B*numpix_rt + bint_B;
-                            const myfloat w_evol = w12
-                                * pow(zplus1_1/(1 + z_ref), order == 0 ? exponent1 : exponent2)
-                                * pow(zplus1_2/(1 + z_ref), order == 0 ? exponent2 : exponent1);
-                            const myfloat z_mean = myfloat(0.5)*(zplus1_1 + zplus1_2) - 1;
+                            if(binp_B < numpix_rp && bint_B < numpix_rt){
+                                const int B = binp_B*numpix_rt + bint_B;
+                                const myfloat w_evol = w_evol_1 * w_2 * pow(zplus1_abs_2/(1 + z_ref), exponent_2);
+                                const myfloat z_mean = myfloat(0.5)*(zplus1_abs_1 + zplus1_abs_2) - 1;
 
-                            atomicAdd(&d_hist[A*tot_pix + B], w_evol);
-                            const myfloat values[NUM_METAL_HISTOGRAMS - 1] = {w_evol,
-                                w_evol*z_mean, w_evol*rp, w_evol*rt};
-                            #pragma unroll
-                            for (int h = 1; h < NUM_METAL_HISTOGRAMS; h++){
-                                atomicAdd(&hist[h*tot_pix + B], values[h - 1]);
+                                atomicAdd(&d_hist[A*nbins + B], w_evol);
+                                const myfloat values[NUM_METAL_HISTOGRAMS] = {0, w_evol,
+                                    w_evol*z_mean, w_evol*rp, w_evol*rt};
+                                #pragma unroll
+                                for(int h = 1; h < NUM_METAL_HISTOGRAMS; h++){
+                                    atomicAdd(&hist[h*nbins + B], values[h]);
+                                }
                             }
                         }
                     }

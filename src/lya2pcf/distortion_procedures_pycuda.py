@@ -126,6 +126,12 @@ class DistortionGPU:
             # Forests copied at once by set_absorbers, about 64 MB of host memory.
             self.distance_batch = max(1, 64*2**20 // (ml * itemsize))
             self.count_forests = count_forests
+            # Pixels of each forest, by index.
+            self.sizes = np.zeros(count_forests, dtype = np.int32)
+            for forests in self.data.values():
+                for forest in forests:
+                    self.sizes[forest.index] = forest.num_points
+            self.neighbors_cache = {}
         else:
             self.gran_dl_d = big['delta_lambda']
             self.gran_odl2_d, self.gran_omega_d = small['omega_delta_lambda2'], small['omega']
@@ -363,44 +369,58 @@ class DistortionGPU:
         # Different absorbers: every pair of pixels also contributes with them swapped.
         add_reverse = np.int32(self.absorbers[0] != self.absorbers[1])
 
-        for forest1 in forest_list[:]:
-            forest1_lenght = forest1.num_points
-            # Looking for neighbors
-            neighbors_full = forest1.neighborhood(self.data, self.angmax)
-            number_of_neighs_full = len(neighbors_full)
+        # The neighbours of all the forests of the pixel, one after the other, so that
+        # they are copied to the GPU once. Not capped at params.number_of_neighs: no
+        # buffer here has that dimension.
+        forests, starts, neigh_index = [], [], []
+        total_neighs = 0
+        for forest1 in forest_list:
             self.forests_seen += 1
-            # Not capped at params.number_of_neighs: no buffer here has that dimension.
-            number_of_neighs = int(np.ceil(number_of_neighs_full*(1.-self.reject_fraction)))
+            neighbors_full = self._neighbors_index(forest1)
+            number_of_neighs = int(np.ceil(len(neighbors_full)*(1.-self.reject_fraction)))
             if number_of_neighs == 0:
                 # This forest have zero neighbors
                 continue
             # Choosing only a percentage of the pairs
-            random.shuffle(neighbors_full)
-            neighbors = neighbors_full[:number_of_neighs]
-            neigh_index = np.array([forest2.index for forest2 in neighbors], dtype = np.int32)
-            neigh_sizes = np.array([forest2.num_points for forest2 in neighbors], dtype = np.int32)
-            base = np.array([forest1.index, forest1_lenght, number_of_neighs], dtype = np.int32)
+            if number_of_neighs < len(neighbors_full):
+                neighbors_full = neighbors_full[random.sample(range(len(neighbors_full)), number_of_neighs)]
+            forests.append((forest1, number_of_neighs))
+            starts.append(total_neighs)
+            neigh_index.append(neighbors_full)
+            total_neighs += number_of_neighs
 
-            base_d = gpuarray.to_gpu(base)
+        if total_neighs > 0:
+            neigh_index = np.concatenate(neigh_index)
             neigh_index_d = gpuarray.to_gpu(neigh_index)
-            neigh_sizes_d = gpuarray.to_gpu(neigh_sizes)
+            neigh_sizes_d = gpuarray.to_gpu(self.sizes[neigh_index])
 
-            # One thread per (pixel of forest1, pixel of forest2, neighbour), as in the distortion.
-            total_blocks_x = int(np.ceil(forest1_lenght / params.distortion_threads_per_block[0]))
-            total_blocks_y = int(np.ceil(int(neigh_sizes.max()) / params.distortion_threads_per_block[1]))
-            total_blocks_z = int(np.ceil(number_of_neighs / params.distortion_threads_per_block[2]))
-            total_blocks_dist = (total_blocks_x, total_blocks_y, total_blocks_z)
+            numpix_rp, numpix_rt = np.int32(self.shape_hist[0]), np.int32(self.shape_hist[1])
+            threads_per_block = (1,) + params.metals_threads_per_block
+            bytes_int = np.dtype(np.int32).itemsize
 
-            # gran_dc_d, dc_abs1_d and dc_abs2_d can be the same buffer (set_absorbers).
-            compute_metals(max_lenght, self.numpix_d, base_d, neigh_index_d, neigh_sizes_d, self.binner_d,
-                self.gran_x_d, self.gran_y_d, self.gran_z_d, self.gran_we_d,
-                self.gran_dc_d, self.dc_abs1_d, self.dc_abs2_d,
-                self.gran_redshift_d, self.gran_z_qso_d,
-                ratio1, ratio2, exponent1, exponent2, myfloat(params.z_ref), add_reverse,
-                self.dist_hist_d, histogram_d,
-                block = params.distortion_threads_per_block, grid = total_blocks_dist)
+            for (forest1, number_of_neighs), start in zip(forests, starts):
+                # gran_dc_d, dc_abs1_d and dc_abs2_d can be the same buffer (set_absorbers).
+                compute_metals(np.int32(forest1.index), np.int32(forest1.num_points), np.int32(number_of_neighs),
+                    np.uintp(neigh_index_d.ptr + start*bytes_int), np.uintp(neigh_sizes_d.ptr + start*bytes_int),
+                    numpix_rp, numpix_rt, max_lenght,
+                    myfloat(params.rpmax), myfloat(params.rtmax),
+                    self.gran_x_d, self.gran_y_d, self.gran_z_d, self.gran_we_d,
+                    self.gran_dc_d, self.dc_abs1_d, self.dc_abs2_d,
+                    self.gran_redshift_d, self.gran_z_qso_d,
+                    ratio1, ratio2, exponent1, exponent2, myfloat(params.z_ref), add_reverse,
+                    self.dist_hist_d, histogram_d,
+                    block = threads_per_block, grid = (forest1.num_points, 1, 1))
 
+        # These copies wait for all the launches.
         cuda.memcpy_dtoh(dist_hist, self.dist_hist_d)
         cuda.memcpy_dtoh(histogram, histogram_d)
 
         return (dist_hist, histogram)
+
+    def _neighbors_index(self, forest1):
+        """ Indices of the neighbours of a forest. They are searched for once and kept for
+        the next pairs of absorbers; which of them are used is drawn for every pair. """
+        if forest1.index not in self.neighbors_cache:
+            self.neighbors_cache[forest1.index] = np.array(
+                [forest2.index for forest2 in forest1.neighborhood(self.data, self.angmax)], dtype = np.int32)
+        return self.neighbors_cache[forest1.index]

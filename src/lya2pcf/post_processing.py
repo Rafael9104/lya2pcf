@@ -111,6 +111,71 @@ def diag_error(da,we):
     return error, mda
 
 
+def export_metals():
+    """ Writes the metal matrices of metals.npz to metals.out.gz, in the layout that Vega
+    reads (with new_metals = False): the binning in the header of the HDU 1, and in the
+    HDU 2, for every pair of absorbers, the columns RP_, RT_, Z_ and DM_ followed by the
+    names of the two. WDM_ is the weight each row of DM_ was divided by; Vega ignores it.
+    """
+    metals = np.load(os.path.join(params.corr_dir, 'metals.npz'))
+    shape_hist = (params.numpix_rp, params.numpix_rt)
+    n_rows = params.numpix_rp * params.numpix_rt
+    rp_center, rt_center = (np.array(axis, dtype = float).ravel() for axis in np.meshgrid(
+        (np.arange(params.numpix_rp) + 0.5) * params.rpmax / params.numpix_rp,
+        (np.arange(params.numpix_rt) + 0.5) * params.rtmax / params.numpix_rt, indexing = 'ij'))
+
+    pairs = [name for name in metals.files if not name.endswith('-histogram')]
+    info, columns = [], {}
+    for pair in pairs:
+        if pair + '-histogram' not in metals.files or metals[pair + '-histogram'].shape != (5,) + shape_hist:
+            raise ValueError('metals.npz does not have the histograms of ' + pair + ' with the bins of the '
+                'parameters file. Run lya2pcf-metals again.')
+        weight_A, weight_B, z_hist, rp_hist, rt_hist = metals[pair + '-histogram'].reshape(5, n_rows)
+        # The averages of the coordinates are over the pairs of absorbers that fell in each bin,
+        # i.e. in the columns of the matrix. A bin without any gets its center and the average z.
+        filled = weight_B != 0
+        rp, rt = rp_center.copy(), rt_center.copy()
+        z = np.full(n_rows, z_hist.sum() / weight_B.sum() if filled.any() else params.z_ref)
+        rp[filled] = rp_hist[filled] / weight_B[filled]
+        rt[filled] = rt_hist[filled] / weight_B[filled]
+        z[filled] = z_hist[filled] / weight_B[filled]
+        if not filled.any():
+            warnings.warn('The matrix of ' + pair + ' is zero: the two absorbers are never within rmax of each other.')
+
+        absorbers = pair.split('-')
+        if not set(absorbers) <= set(params.absorbers):
+            raise ValueError('metals.npz has the pair ' + pair + ', with a metal that is not in the parameters file.')
+        name = '_'.join(params.vega_names.get(absorber, absorber) for absorber in absorbers)
+        columns['RP_' + name] = rp
+        columns['RT_' + name] = rt
+        columns['Z_' + name] = z
+        columns['DM_' + name] = metals[pair]
+        columns['WDM_' + name] = weight_A
+        info.append((name, *(params.absorbers[absorber] for absorber in absorbers)))
+
+    for absorber in sorted(set('-'.join(pairs).split('-')) - set(params.vega_names)):
+        print('The metal ' + absorber + ' is not in vega_names: it is exported with that name.')
+
+    header = {
+    'RPMIN': 0,
+    'RPMAX': params.rpmax,
+    'RTMAX': params.rtmax,
+    'NP': params.numpix_rp,
+    'NT': params.numpix_rt,
+    'ZREF': params.z_ref,
+    'GAMMA': params.gamma,
+    'GAMMAMET': params.gamma_metals,
+    'OMEGAM': params.Omm,
+    'OMEGAR': 0,
+    'OMEGAK': 0,
+    'WL': -1}
+    info = np.array(info, dtype = [('PAIR', 'S' + str(max(len(row[0]) for row in info))), ('LAMBDA1', 'f8'), ('LAMBDA2', 'f8')])
+    with fitsio.FITS(os.path.join(params.corr_dir, 'metals.out.gz'), 'rw', clobber = True) as fits_file:
+        fits_file.write(info, extname = 'INFO', header = header)
+        fits_file.write(list(columns.values()), names = list(columns), extname = 'METALS')
+    print('The metal matrices were exported to metals.out.gz.')
+
+
 def main():
     parser = argparse.ArgumentParser(formatter_class=argparse.ArgumentDefaultsHelpFormatter,
         description='This program takes the histogram files computed by the correlation step and outputs the correlation.')
@@ -127,6 +192,10 @@ def main():
     error_name_file = 'error_2d'
     fits_name_file = "correlation.out.gz"
 
+
+    # First, since it does not depend on the correlation.
+    if os.path.exists(os.path.join(params.corr_dir, 'metals.npz')):
+        export_metals()
 
     print('Looking for histogram files in ' + params.corr_dir)
     histogram_files = glob.glob(os.path.join(params.corr_dir, name_partials))
